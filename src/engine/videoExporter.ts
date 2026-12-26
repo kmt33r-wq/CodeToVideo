@@ -567,6 +567,7 @@ export async function exportPyodideVideo({
 
     const frameDurationUs = Math.round(1_000_000 / fps);
     const keyFrameInterval = Math.max(fps, Math.round(fps * 2));
+    let lastProgressPushMs = 0;
 
     try {
       for (let i = 0; i < totalFrames; i++) {
@@ -607,15 +608,17 @@ export async function exportPyodideVideo({
         }
 
         const doneFrame = i + 1;
-        onProgress({
-          frame: doneFrame,
-          totalFrames,
-          seconds: Math.min(durationSec, doneFrame / fps),
-          percent: Math.min(99, 12 + Math.round((doneFrame / totalFrames) * 87)),
-          statusText: `جارٍ رسم وترميز الإطار ${doneFrame} من ${totalFrames}...`,
-        });
-
-        await yieldTick();
+        const nowMs = performance.now();
+        if (doneFrame === 1 || doneFrame === totalFrames || nowMs - lastProgressPushMs >= 120) {
+          lastProgressPushMs = nowMs;
+          onProgress({
+            frame: doneFrame,
+            totalFrames,
+            seconds: Math.min(durationSec, doneFrame / fps),
+            percent: Math.min(99, 12 + Math.round((doneFrame / totalFrames) * 87)),
+            statusText: `جارٍ رسم وترميز الإطار ${doneFrame} من ${totalFrames}...`,
+          });
+        }
       }
 
       if (signal.aborted) {

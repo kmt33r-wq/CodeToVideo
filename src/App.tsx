@@ -27,6 +27,39 @@ import type {
 } from './types/studio';
 
 const STORAGE_KEY = 'athar_studio_saved_presets_v1';
+const SESSION_KEY = 'athar_studio_session_v1';
+
+interface SavedSession {
+  config: AnimationConfig;
+  scriptFilename: string;
+  customCode?: string;
+  activeTab: WorkspaceTab;
+  mobilePane: MobilePane;
+  currentTime?: number;
+}
+
+function loadSavedSession(): SavedSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedSession>;
+    if (!parsed || !parsed.config || typeof parsed.config !== 'object') return null;
+    const entry = getPythonTemplateEntry(parsed.config.template) ?? DEFAULT_PYTHON_TEMPLATE;
+    return {
+      config: { ...parsed.config, template: parsed.config.customMode ? parsed.config.template : entry.id, duration: 15 },
+      scriptFilename: typeof parsed.scriptFilename === 'string' && parsed.scriptFilename ? parsed.scriptFilename : entry.filename,
+      customCode: typeof parsed.customCode === 'string' ? parsed.customCode : undefined,
+      activeTab: parsed.activeTab === 'templates' || parsed.activeTab === 'code' ? parsed.activeTab : 'editor',
+      mobilePane:
+        parsed.mobilePane === 'settings' || parsed.mobilePane === 'code' || parsed.mobilePane === 'templates'
+          ? parsed.mobilePane
+          : 'preview',
+      currentTime: typeof parsed.currentTime === 'number' && Number.isFinite(parsed.currentTime) ? parsed.currentTime : 0,
+    };
+  } catch {
+    return null;
+  }
+}
 
 type MobilePane = 'preview' | 'settings' | 'code' | 'templates';
 
@@ -62,30 +95,43 @@ function loadSavedPresets(): SavedPreset[] {
 
 export default function App() {
   const isDesktop = useIsDesktop();
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('editor');
-  const [mobilePane, setMobilePane] = useState<MobilePane>('preview');
+  const initialSessionRef = useRef<SavedSession | null | undefined>(undefined);
+  if (initialSessionRef.current === undefined) {
+    initialSessionRef.current = loadSavedSession();
+  }
+  const initialSession = initialSessionRef.current;
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => initialSession?.activeTab ?? 'editor');
+  const [mobilePane, setMobilePane] = useState<MobilePane>(() => initialSession?.mobilePane ?? 'preview');
   const [config, setConfig] = useState<AnimationConfig>(() =>
-    createConfigFromTemplate(DEFAULT_PYTHON_TEMPLATE.id, {
-      width: 720,
-      height: 1280,
-      fps: 30,
-      duration: 15,
-      signature: DEFAULT_PYTHON_TEMPLATE.defaultSignature,
-      showCodeScroll: true,
-      showGlow: true,
-    })
+    initialSession?.config
+      ? initialSession.config
+      : createConfigFromTemplate(DEFAULT_PYTHON_TEMPLATE.id, {
+          width: 720,
+          height: 1280,
+          fps: 30,
+          duration: 15,
+          signature: DEFAULT_PYTHON_TEMPLATE.defaultSignature,
+          showCodeScroll: true,
+          showGlow: true,
+        })
   );
   const [pythonCode, setPythonCode] = useState<string>('');
   const [appliedCode, setAppliedCode] = useState<string>('');
-  const [scriptFilename, setScriptFilename] = useState<string>(DEFAULT_PYTHON_TEMPLATE.filename);
+  const [scriptFilename, setScriptFilename] = useState<string>(
+    () => initialSession?.scriptFilename ?? DEFAULT_PYTHON_TEMPLATE.filename
+  );
   const [codeVersion, setCodeVersion] = useState<number>(1);
   const [lastParseResult, setLastParseResult] = useState<ParseResult | null>(null);
 
-  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [currentTime, setCurrentTime] = useState<number>(() => initialSession?.currentTime ?? 0);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [isLooping, setIsLooping] = useState<boolean>(true);
   const [isEngineReady, setIsEngineReady] = useState<boolean>(false);
   const [isBakedVideoActive, setIsBakedVideoActive] = useState<boolean>(false);
+  const [isTabHidden, setIsTabHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false
+  );
 
   const [importOpen, setImportOpen] = useState<boolean>(false);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
@@ -94,6 +140,36 @@ export default function App() {
 
   const lastTickRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const currentTimeRef = useRef<number>(currentTime);
+  const configRef = useRef<AnimationConfig>(config);
+  const appliedCodeRef = useRef<string>(appliedCode);
+  const scriptFilenameRef = useRef<string>(scriptFilename);
+  const activeTabRef = useRef<WorkspaceTab>(activeTab);
+  const mobilePaneRef = useRef<MobilePane>(mobilePane);
+
+  useEffect(() => {
+    currentTimeRef.current = currentTime;
+  }, [currentTime]);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => {
+    appliedCodeRef.current = appliedCode;
+  }, [appliedCode]);
+
+  useEffect(() => {
+    scriptFilenameRef.current = scriptFilename;
+  }, [scriptFilename]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    mobilePaneRef.current = mobilePane;
+  }, [mobilePane]);
 
   const showNotice = useCallback((text: string) => {
     setNotice(text);
@@ -101,15 +177,25 @@ export default function App() {
     noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2400);
   }, []);
 
-  // Load the default unchanged Python file on startup
+  // Load restored session template/custom code or default template on startup
   useEffect(() => {
     let cancelled = false;
-    loadPythonTemplateSource(DEFAULT_PYTHON_TEMPLATE)
+    const saved = initialSessionRef.current;
+    if (saved?.config.customMode && saved.customCode && saved.customCode.trim()) {
+      setPythonCode(saved.customCode);
+      setAppliedCode(saved.customCode);
+      setScriptFilename(saved.scriptFilename);
+      setCodeVersion((v) => v + 1);
+      return;
+    }
+
+    const entry = (saved ? getPythonTemplateEntry(saved.config.template) : null) ?? DEFAULT_PYTHON_TEMPLATE;
+    loadPythonTemplateSource(entry)
       .then((src) => {
         if (cancelled) return;
         setPythonCode(src);
         setAppliedCode(src);
-        setScriptFilename(DEFAULT_PYTHON_TEMPLATE.filename);
+        setScriptFilename(entry.filename);
         setCodeVersion((v) => v + 1);
       })
       .catch((err: unknown) => {
@@ -121,6 +207,50 @@ export default function App() {
     };
   }, [showNotice]);
 
+  // Persist active workspace so if Android/iOS discards the tab in background, state is restored seamlessly
+  const persistSession = useCallback((includeTime = false) => {
+    try {
+      const cfg = configRef.current;
+      const code = appliedCodeRef.current;
+      const payload: SavedSession = {
+        config: cfg,
+        scriptFilename: scriptFilenameRef.current,
+        customCode: cfg.customMode && code.length > 0 && code.length <= 200_000 ? code : undefined,
+        activeTab: activeTabRef.current,
+        mobilePane: mobilePaneRef.current,
+        currentTime: includeTime ? currentTimeRef.current : undefined,
+      };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => persistSession(false), 300);
+    return () => window.clearTimeout(id);
+  }, [config, appliedCode, scriptFilename, activeTab, mobilePane, persistSession]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      const hidden = document.hidden;
+      setIsTabHidden(hidden);
+      if (hidden) {
+        lastTickRef.current = null;
+        persistSession(true);
+      }
+    };
+    const onPageHide = () => {
+      persistSession(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [persistSession]);
+
   // Persist saved presets
   useEffect(() => {
     try {
@@ -130,9 +260,9 @@ export default function App() {
     }
   }, [savedPresets]);
 
-  // Playback loop (waits until Pyodide finishes compiling; yields to native <video> when baked preview is active)
+  // Playback loop (waits until Pyodide finishes compiling; yields when tab is hidden or baked video is active)
   useEffect(() => {
-    if (!isPlaying || exportOpen || !isEngineReady || isBakedVideoActive) {
+    if (!isPlaying || exportOpen || !isEngineReady || isBakedVideoActive || isTabHidden) {
       lastTickRef.current = null;
       return;
     }
@@ -169,7 +299,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, isLooping, config.duration, config.speed, exportOpen, isEngineReady, isBakedVideoActive]);
+  }, [isPlaying, isLooping, config.duration, config.speed, exportOpen, isEngineReady, isBakedVideoActive, isTabHidden]);
 
   // Keyboard shortcut: Space toggles playback outside text inputs
   useEffect(() => {

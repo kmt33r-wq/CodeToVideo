@@ -7,11 +7,13 @@ import {
   pyodideClient,
   type PyodideProgress,
 } from '../engine/pyodideClient';
+import { buildVideoCacheKey, getCachedVideo, saveCachedVideo } from '../engine/videoCache';
 import {
   downloadCanvasElementPng,
   exportPyodideVideo,
   type ExportProgress,
 } from '../engine/videoExporter';
+import { acquireExportWakeLock } from '../engine/wakeLock';
 import type { AnimationConfig } from '../types/studio';
 
 const PREVIEW_FPS = 24;
@@ -19,9 +21,9 @@ const PREVIEW_MAX_EDGE = 640;
 
 function getMaxCacheFrames(): number {
   if (typeof window !== 'undefined' && window.innerWidth < 768) {
-    return 72;
+    return 24;
   }
-  return 180;
+  return 72;
 }
 
 interface BakedVideoState {
@@ -111,6 +113,7 @@ export function PreviewStage({
   const pyErrorRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const bakeAbortRef = useRef<AbortController | null>(null);
+  const wakeLockReleaseRef = useRef<(() => void) | null>(null);
   const bakeStartMsRef = useRef<number>(0);
   const bakedUrlRef = useRef<string | null>(null);
   const bakedConfigKeyRef = useRef<string>(bakedConfigKey);
@@ -190,10 +193,95 @@ export function PreviewStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bakedConfigKey]);
 
+  // Release GPU ImageBitmap cache and halt background worker/decoder activity whenever the user leaves the browser tab
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        pendingRenderRef.current = null;
+        clearFrameCache();
+        lastRenderedKeyRef.current = '';
+        if (videoRef.current && !videoRef.current.paused) {
+          videoRef.current.pause();
+        }
+      } else if (isBakedActiveRef.current && isPlayingRef.current && videoRef.current) {
+        const playPromise = videoRef.current.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {});
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  // Restore a previously finished baked/exported video from IndexedDB after mobile refreshes
+  useEffect(() => {
+    if (!pythonCode.trim() || isBaking) return;
+    if (bakedVideo && bakedVideo.configKey === bakedConfigKey) return;
+    let cancelled = false;
+    const reqKey = bakedConfigKey;
+
+    const lookup = async () => {
+      for (const fpsCandidate of [60, 30, 24]) {
+        const cacheKey = buildVideoCacheKey({
+          filename: scriptFilename,
+          code: pythonCode,
+          width: config.width,
+          height: config.height,
+          duration: config.duration,
+          fps: fpsCandidate,
+          signature: config.signature,
+          showCode: config.showCodeScroll !== false,
+          showGlow: config.showGlow,
+        });
+        const cached = await getCachedVideo(cacheKey);
+        if (cancelled || !mountedRef.current || bakedConfigKeyRef.current !== reqKey) return;
+        if (cached) {
+          const url = URL.createObjectURL(cached.blob);
+          revokeBakedUrl();
+          bakedUrlRef.current = url;
+          setBakedVideo({
+            url,
+            filename: cached.filename,
+            fps: cached.fps,
+            width: cached.width,
+            height: cached.height,
+            mimeType: cached.mimeType,
+            extension: cached.extension,
+            configKey: reqKey,
+          });
+          return;
+        }
+      }
+    };
+
+    void lookup();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    pythonCode,
+    scriptFilename,
+    config.width,
+    config.height,
+    config.duration,
+    config.signature,
+    config.showCodeScroll,
+    config.showGlow,
+    bakedConfigKey,
+    bakedVideo,
+    isBaking,
+    revokeBakedUrl,
+  ]);
+
   useEffect(() => {
     return () => {
       clearFrameCache();
       bakeAbortRef.current?.abort();
+      wakeLockReleaseRef.current?.();
+      wakeLockReleaseRef.current = null;
       revokeBakedUrl();
     };
   }, [revokeBakedUrl]);
@@ -415,7 +503,13 @@ export function PreviewStage({
     };
 
     const flush = async () => {
-      if (inFlightRef.current || !pendingRenderRef.current || isBakingRef.current || isBakedActiveRef.current) {
+      if (
+        inFlightRef.current ||
+        !pendingRenderRef.current ||
+        isBakingRef.current ||
+        isBakedActiveRef.current ||
+        (typeof document !== 'undefined' && document.hidden)
+      ) {
         return;
       }
       const next = pendingRenderRef.current;
@@ -540,6 +634,8 @@ export function PreviewStage({
   const handleCancelBake = useCallback(() => {
     bakeAbortRef.current?.abort();
     bakeAbortRef.current = null;
+    wakeLockReleaseRef.current?.();
+    wakeLockReleaseRef.current = null;
     isBakingRef.current = false;
     setIsBaking(false);
     setBakeProgress(null);
@@ -551,6 +647,7 @@ export function PreviewStage({
     async (targetFps: number) => {
       if (!sceneReady || !pythonCode.trim()) return;
       bakeAbortRef.current?.abort();
+      wakeLockReleaseRef.current?.();
       pendingRenderRef.current = null;
       isBakingRef.current = true;
       setIsBaking(true);
@@ -572,6 +669,7 @@ export function PreviewStage({
 
       const controller = new AbortController();
       bakeAbortRef.current = controller;
+      wakeLockReleaseRef.current = acquireExportWakeLock();
 
       try {
         const exported = await exportPyodideVideo({
@@ -615,6 +713,27 @@ export function PreviewStage({
           extension: exported.format.extension,
           configKey: reqKey,
         });
+        // Persist completed video in IndexedDB so mobile tab reloads keep it ready
+        void saveCachedVideo({
+          key: buildVideoCacheKey({
+            filename: scriptFilename,
+            code: pythonCode,
+            width: config.width,
+            height: config.height,
+            duration: config.duration,
+            fps: targetFps,
+            signature: config.signature,
+            showCode: config.showCodeScroll !== false,
+            showGlow: config.showGlow,
+          }),
+          blob: exported.blob,
+          filename: exported.filename,
+          fps: targetFps,
+          width: config.width,
+          height: config.height,
+          mimeType: exported.format.mimeType,
+          extension: exported.format.extension,
+        });
         lastReportedVideoTimeRef.current = 0;
         setShowBaked(true);
         onVideoTimeSync?.(0, false);
@@ -626,6 +745,8 @@ export function PreviewStage({
           setBakeError(err instanceof Error ? err.message : 'تعذّر تجهيز الفيديو السلس.');
         }
       } finally {
+        wakeLockReleaseRef.current?.();
+        wakeLockReleaseRef.current = null;
         if (bakeAbortRef.current === controller) {
           bakeAbortRef.current = null;
         }
@@ -807,6 +928,9 @@ export function PreviewStage({
                   </>
                 )}
               </div>
+              <p className="text-[11px] text-[#989ca6] max-w-[230px] leading-relaxed">
+                أبقِ الصفحة مفتوحة حتى يكتمل التجهيز، وبعدها سيُحفظ الفيديو تلقائياً.
+              </p>
               <div className="flex items-center gap-2 pt-1">
                 {bakeFps === 60 && (
                   <button
