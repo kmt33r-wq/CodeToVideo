@@ -1,7 +1,7 @@
 // Lightweight IndexedDB cache storing up to the latest 2 finished MP4/WebM blobs
 // so completed exports and baked previews survive mobile browser tab reloads.
 
-const DB_NAME = 'athar_studio_video_cache_v1';
+const DB_NAME = 'athar_studio_video_cache_v2';
 const STORE_NAME = 'videos';
 const MAX_ENTRIES = 2;
 

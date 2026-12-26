@@ -75,40 +75,55 @@ function toEven(n: number): number {
   return v % 2 === 0 ? v : v - 1;
 }
 
-/** Finds a supported H.264 VideoEncoder config for the target dimensions */
+/** Finds a supported zero-B-frame H.264 VideoEncoder config for smooth CFR mobile playback */
 async function findSupportedH264Config(
   width: number,
   height: number,
   fps: number,
   bitrate: number
 ): Promise<VideoEncoderConfig | null> {
+  // Prioritize Constrained Baseline / Baseline profiles FIRST:
+  // By H.264 spec they forbid B-frames, so every chunk arrives strictly in
+  // presentation order (PTS === DTS) — critical for mp4-muxer without ctts
+  // and for stutter-free hardware decoding on Android & iOS players.
   const codecs = [
-    'avc1.640028', // High Profile L4.0 (best quality at 720x1280+)
-    'avc1.4d002a', // Main Profile L4.2
+    'avc1.42E02a', // Constrained Baseline L4.2 (1080p60)
+    'avc1.42E028', // Constrained Baseline L4.0 (1080p30 / 720p60)
+    'avc1.42E01f', // Constrained Baseline L3.1 (720p30)
+    'avc1.42002a', // Baseline L4.2
     'avc1.420028', // Baseline L4.0
-    'avc1.42E01E', // Baseline L3.0
     'avc1.42001f', // Baseline L3.1
+    'avc1.42E01E', // Constrained Baseline L3.0
+    'avc1.4d002a', // Main L4.2 fallback
+    'avc1.4d0028', // Main L4.0 fallback
+    'avc1.64002a', // High L4.2 fallback
+    'avc1.640028', // High L4.0 fallback
+    'avc1.640033', // High L5.1 fallback
   ];
   const accelModes: HardwareAcceleration[] = ['no-preference', 'prefer-hardware', 'prefer-software'];
+  const latencyModes: Array<LatencyMode | undefined> = ['realtime', undefined];
 
   for (const codec of codecs) {
-    for (const hardwareAcceleration of accelModes) {
-      try {
-        const candidate: VideoEncoderConfig = {
-          codec,
-          width,
-          height,
-          bitrate,
-          framerate: fps,
-          hardwareAcceleration,
-          latencyMode: 'quality',
-        };
-        const res = await VideoEncoder.isConfigSupported(candidate);
-        if (res.supported) {
-          return res.config ?? candidate;
+    for (const latencyMode of latencyModes) {
+      for (const hardwareAcceleration of accelModes) {
+        try {
+          const candidate: VideoEncoderConfig = {
+            codec,
+            width,
+            height,
+            bitrate,
+            framerate: fps,
+            hardwareAcceleration,
+            ...(latencyMode ? { latencyMode } : {}),
+            avc: { format: 'avc' },
+          };
+          const res = await VideoEncoder.isConfigSupported(candidate);
+          if (res.supported) {
+            return res.config ?? candidate;
+          }
+        } catch {
+          // try next
         }
-      } catch {
-        // try next
       }
     }
   }
@@ -160,10 +175,18 @@ async function exportWithWebCodecs({
     firstTimestampBehavior: 'offset',
   });
 
+  const frameDurationUs = Math.round(1_000_000 / fps);
+  const keyFrameInterval = Math.max(15, fps);
   let encodeError: Error | null = null;
+  let encodedChunkIndex = 0;
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
-      muxer.addVideoChunk(chunk, meta);
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      const tsUs = Math.round((encodedChunkIndex * 1_000_000) / fps);
+      const nextTsUs = Math.round(((encodedChunkIndex + 1) * 1_000_000) / fps);
+      encodedChunkIndex++;
+      muxer.addVideoChunkRaw(data, chunk.type, tsUs, nextTsUs - tsUs, meta);
     },
     error: (err) => {
       encodeError = err instanceof Error ? err : new Error(String(err));
@@ -171,9 +194,6 @@ async function exportWithWebCodecs({
   });
 
   encoder.configure(encoderConfig);
-
-  const frameDurationUs = Math.round(1_000_000 / fps);
-  const keyFrameInterval = Math.max(fps, Math.round(fps * 2));
 
   try {
     for (let i = 0; i < totalFrames; i++) {
@@ -554,20 +574,25 @@ export async function exportPyodideVideo({
       firstTimestampBehavior: 'offset',
     });
 
+    const frameDurationUs = Math.round(1_000_000 / fps);
+    const keyFrameInterval = Math.max(15, fps);
+    let lastProgressPushMs = 0;
     let encodeError: Error | null = null;
+    let encodedChunkIndex = 0;
     const encoder = new VideoEncoder({
       output: (chunk, meta) => {
-        muxer.addVideoChunk(chunk, meta);
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        const tsUs = Math.round((encodedChunkIndex * 1_000_000) / fps);
+        const nextTsUs = Math.round(((encodedChunkIndex + 1) * 1_000_000) / fps);
+        encodedChunkIndex++;
+        muxer.addVideoChunkRaw(data, chunk.type, tsUs, nextTsUs - tsUs, meta);
       },
       error: (err) => {
         encodeError = err instanceof Error ? err : new Error(String(err));
       },
     });
     encoder.configure(encoderConfig);
-
-    const frameDurationUs = Math.round(1_000_000 / fps);
-    const keyFrameInterval = Math.max(fps, Math.round(fps * 2));
-    let lastProgressPushMs = 0;
 
     try {
       for (let i = 0; i < totalFrames; i++) {
@@ -718,7 +743,7 @@ export async function exportPyodideVideo({
         totalFrames,
         seconds: Math.min(durationSec, doneFrame / fps),
         percent: Math.min(99, 12 + Math.round((doneFrame / totalFrames) * 87)),
-        statusText: `جارٍ تسجيل الإطار ${doneFrame} من ${totalFrames}...`,
+        statusText: `WebCodecs غير مدعوم — جارٍ التسجيل الاحتياطي ${doneFrame}/${totalFrames}...`,
       });
     }
   } catch (err) {
