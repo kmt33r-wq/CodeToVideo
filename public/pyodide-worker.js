@@ -359,6 +359,7 @@ _STATE = {
     "anchor_slice": [],
     "anchor_total_chars": 0,
     "rose_cache": None,
+    "tulip_cache": None,
 }
 
 def _smooth(a, b, x):
@@ -430,6 +431,7 @@ def _load_template(code, filename="template.py", art_w=540, art_h=720):
     _STATE["panel_cache_key"] = None
     _STATE["panel_cache_img"] = None
     _STATE["rose_cache"] = None
+    _STATE["tulip_cache"] = None
 
     # Precompute code-window anchor lines once per script load
     total_lines = len(lines)
@@ -437,6 +439,7 @@ def _load_template(code, filename="template.py", art_w=540, art_h=720):
     for marker in (
         "def build_peony",
         "def build_rose",
+        "class Tulip",
         "def build_wing_sprite",
         "def build_sakura_blossom",
         "def build_lotus_layer",
@@ -736,11 +739,245 @@ def _compose_rose_painter_art_at(t_sec, show_glow=True):
 
     return _finish_painter_surface(painter, scene.image[:, :3].reshape(h, w, 3), scene.kind.reshape(h, w), bg_color, glow_tint, show_glow)
 
+def _compose_starlit_rose_art_at(t_sec, show_glow=True):
+    """Animates 3-channel starlit_roses_c3454c51.py Painter/Scene scripts (0..15s) without calling _draw_hud."""
+    painter = _STATE["painter"]
+    ns = _STATE["ns"]
+    scene = painter.scene
+    w, h = int(scene.width), int(scene.height)
+    bg_color = ns.get("BACKGROUND", (0, 0, 0))
+    glow_tint = float(ns.get("GLOW_TINT", 0.24)) if show_glow else 0.0
+    knot = ns.get("KNOT", (250.0, 900.0))
+    sheen_base = float(ns.get("SHEEN", 0.0))
+    sheen = sheen_base + 0.35 * math.sin(t_sec * 0.85)
+    paper_tilts = ns.get("PAPER_TILTS", ())
+    leaf_tilts = ns.get("LEAF_TILTS", ())
+    leaves_spec = ns.get("LEAVES", ())
+    buds_spec = ns.get("BUDS", ())
+    roses_spec = ns.get("ROSES", ())
+    bow_tilt = float(ns.get("BOW_TILT", 0.0))
+    back_petals = ns.get("BACK_PETALS", ())
+    front_petals = ns.get("FRONT_PETALS", ())
+    sparkle_light_mult = float(ns.get("SPARKLE_LIGHT", 1.0))
+
+    scene.image = np.zeros((w * h, 3), np.float32)
+    scene.kind = np.zeros(w * h, np.uint8)
+
+    # 0.0s -> 1.6s: Starry sky fade in
+    sky_fade = _smooth(0.0, 1.6, t_sec)
+    if sky_fade > 0.01:
+        scene._sky()
+        if sky_fade < 0.99:
+            scene.image *= np.float32(sky_fade)
+
+    if back_petals and t_sec > 0.2:
+        scene._petals(back_petals)
+
+    # 0.3s -> 2.1s: Lower stems, skirt & back wrapping papers
+    lstem_fade = _smooth(0.3, 1.4, t_sec)
+    if lstem_fade > 0.01:
+        scene.stamp(scene.lower_stems, knot, sheen=sheen, fade=lstem_fade)
+    skirt_fade = _smooth(0.5, 1.6, t_sec)
+    if skirt_fade > 0.01:
+        scene.stamp(scene.skirt, knot, sheen=sheen, fade=skirt_fade)
+    for i, paper in enumerate(scene.back):
+        tilt = float(paper_tilts[i]) if i < len(paper_tilts) else 0.0
+        fade = _smooth(0.6 + i * 0.25, 1.7 + i * 0.25, t_sec)
+        if fade > 0.01:
+            scene.stamp(paper, knot, tilt, sheen=sheen - i, fade=fade)
+
+    # 1.1s -> 2.5s: Stems & leaves
+    stem_fade = _smooth(1.1, 2.2, t_sec)
+    if stem_fade > 0.01:
+        scene.stamp(scene.stems, knot, sheen=sheen, fade=stem_fade)
+    n_leaves = max(1, len(scene.leaves))
+    for i, leaf in enumerate(scene.leaves):
+        spec = leaves_spec[i] if i < len(leaves_spec) else (knot,)
+        tilt = float(leaf_tilts[i]) if i < len(leaf_tilts) else 0.0
+        st = 1.3 + (i / n_leaves) * 1.0
+        fade = _smooth(st, st + 0.65, t_sec)
+        if fade > 0.01:
+            scene.stamp(leaf, spec[0], tilt, sheen=sheen, fade=fade)
+
+    # 1.8s -> 5.0s: Buds & roses bloom one by one
+    for i, (bud, spec) in enumerate(zip(scene.buds, buds_spec)):
+        st = 1.75 + i * 0.28
+        fade = _smooth(st, st + 0.75, t_sec)
+        if fade > 0.01:
+            scene.stamp(bud, spec[:2], spec[8], sheen=sheen, fade=fade)
+    for i, (rose, spec) in enumerate(zip(scene.roses, roses_spec)):
+        st = 2.0 + i * 0.45
+        fade = _smooth(st, st + 0.95, t_sec)
+        if fade > 0.01:
+            vec = np.array([float(spec[3]), float(spec[4]), 1.0], np.float32)
+            nrm = float(np.linalg.norm(vec)) or 1.0
+            lift = 0.42 * float(spec[2]) * (vec[:2] / nrm)
+            scene.stamp(rose, (float(spec[0]) - float(lift[0]), float(spec[1]) - float(lift[1])), spec[8], sheen=sheen, fade=fade)
+
+    # 4.2s -> 6.4s: Front wrapping papers, ribbon tails & bow
+    offset = len(scene.back)
+    for i, paper in enumerate(scene.front):
+        idx = offset + i
+        tilt = float(paper_tilts[idx]) if idx < len(paper_tilts) else 0.0
+        fade = _smooth(4.15 + i * 0.35, 5.25 + i * 0.35, t_sec)
+        if fade > 0.01:
+            scene.stamp(paper, knot, tilt, sheen=sheen - idx, fade=fade)
+    rib_fade = _smooth(4.85, 6.2, t_sec)
+    if rib_fade > 0.01:
+        for tail in scene.tails:
+            scene.stamp(tail, knot, fade=rib_fade)
+        bow_fade = _smooth(5.2, 6.4, t_sec)
+        if bow_fade > 0.01:
+            scene.stamp(scene.bow, knot, bow_tilt, sheen=sheen, fade=bow_fade)
+
+    if t_sec > 1.2:
+        try:
+            scene._dapple()
+        except Exception:
+            pass
+
+    spark_fade = _smooth(5.4, 7.0, t_sec)
+    if spark_fade > 0.01 and hasattr(scene, "sparkle_rose"):
+        places = scene.places[scene.sparkle_rose] + scene.sparkle_offset
+        for idx, (place, light, size) in enumerate(zip(places, scene.sparkle_light, scene.sparkle_reach)):
+            twinkle = 0.65 + 0.35 * math.sin(t_sec * 2.5 + idx * 1.6)
+            scene._star(place, size, sparkle_light_mult * float(light) * spark_fade * twinkle)
+
+    if front_petals and t_sec > 5.8:
+        scene._petals(front_petals)
+
+    return _finish_painter_surface(painter, scene.image.reshape(h, w, 3), scene.kind.reshape(h, w), bg_color, glow_tint, show_glow)
+
+def _build_tulip_cache(scene, ns):
+    """Precomputes heavy 3D Tulip bouquet geometry/shadow/ribbon once so each frame only animates glow & stars."""
+    w, h = int(scene.width), int(scene.height)
+    lamps = ns.get("LAMPS", (1.0,))
+    lamp_dim = float(ns.get("LAMP_DIM", 0.66))
+    lamp_light = float(ns.get("LAMP_LIGHT", 1.30))
+    lamp_color = np.array(ns.get("LAMP_COLOR", (255, 150, 84)), np.float32) / 255.0
+
+    scene.dawn = 1.0 - lamp_dim * float(np.clip(lamps, 0, 1).mean())
+    shown, traits, kind = scene._gather()
+
+    # Separate base bouquet shading from the internal warm lantern glow inside each tulip
+    shaded_full = scene._shade(shown, traits)
+    lamp_contrib = (lamp_light * traits[:, 11])[:, None] * lamp_color * (0.16 + 0.84 * traits[:, 3:6])
+    shaded_base = np.maximum(shaded_full - lamp_contrib, 0.0)
+
+    # Render base bouquet (without internal lantern glow) + organza ribbon through _lean
+    scene.image = np.zeros((w * h, 3), np.float32)
+    scene.kind = kind.copy()
+    scene.image[shown] = shaded_base
+    if hasattr(scene, "_ribbon"):
+        scene._ribbon()
+    base_img, leaned_kind = scene._lean(scene.image.reshape(h, w, 3), scene.kind.reshape(h, w))
+
+    # Render full bouquet (with internal lantern glow) + organza ribbon through the exact same _lean warp
+    # so the semi-transparent organza ribbon & bow accurately occlude the internal lantern glow.
+    scene.image = np.zeros((w * h, 3), np.float32)
+    scene.kind = kind.copy()
+    scene.image[shown] = shaded_full
+    if hasattr(scene, "_ribbon"):
+        scene._ribbon()
+    full_img, _ = scene._lean(scene.image.reshape(h, w, 3), scene.kind.reshape(h, w))
+    lamp_img = np.maximum(full_img - base_img, 0.0)
+
+    # Precompute starry sky + dust layer
+    sky_img = np.zeros((w * h, 3), np.float32)
+    sky_kind = np.zeros(w * h, np.uint8)
+    if hasattr(scene, "_sky"):
+        scene.image = sky_img
+        scene.kind = sky_kind
+        scene._sky()
+        sky_img = scene.image.reshape(h, w, 3).copy()
+        sky_kind = scene.kind.reshape(h, w).copy()
+    else:
+        sky_img = sky_img.reshape(h, w, 3)
+        sky_kind = sky_kind.reshape(h, w)
+
+    # Precompute drifting petals layer
+    drift_img = np.zeros((w * h, 3), np.float32)
+    drift_kind = np.zeros(w * h, np.uint8)
+    if hasattr(scene, "_drift"):
+        scene.image = drift_img
+        scene.kind = drift_kind
+        scene._drift()
+        drift_img = scene.image.reshape(h, w, 3).copy()
+        drift_kind = scene.kind.reshape(h, w).copy()
+    else:
+        drift_img = drift_img.reshape(h, w, 3)
+        drift_kind = drift_kind.reshape(h, w)
+
+    return {
+        "base_img": base_img.astype(np.float32),
+        "base_kind": leaned_kind.copy(),
+        "lamp_img": lamp_img.astype(np.float32),
+        "sky_img": sky_img,
+        "sky_kind": sky_kind,
+        "drift_img": drift_img,
+        "drift_kind": drift_kind,
+    }
+
+def _compose_tulip_art_at(t_sec, show_glow=True):
+    """Animates Tulip Lantern Bouquet Painter scripts (0..15s) smoothly using cached 3D geometry."""
+    painter = _STATE["painter"]
+    ns = _STATE["ns"]
+    scene = painter.scene
+    if _STATE["tulip_cache"] is None:
+        _STATE["tulip_cache"] = _build_tulip_cache(scene, ns)
+    cache = _STATE["tulip_cache"]
+
+    w, h = int(scene.width), int(scene.height)
+    bg_color = ns.get("BACKGROUND", (0, 0, 0))
+    glow_tint = float(ns.get("GLOW_TINT", 0.25)) if show_glow else 0.0
+    sparkles_spec = ns.get("SPARKLES", ())
+    sparkle_color = np.array(ns.get("SPARKLE_COLOR", (255, 236, 204)), np.float32) / 255.0
+
+    # 0.0s -> 2.4s: Tulip bouquet & organza ribbons emerge softly
+    bouquet_fade = _smooth(0.0, 2.3, t_sec)
+    # 1.0s -> 3.8s+: Internal tulip lanterns illuminate and breathe warmly
+    lamp_fade = _smooth(0.9, 3.6, t_sec) * (0.76 + 0.24 * math.sin(t_sec * 1.45))
+    # 0.0s -> 1.8s+: Starry sky & gold dust fade in and gently twinkle
+    sky_fade = _smooth(0.0, 1.8, t_sec) * (0.82 + 0.18 * math.sin(t_sec * 1.15))
+    # 3.8s -> 5.8s: Floating petals fade in
+    drift_fade = _smooth(3.8, 5.8, t_sec)
+
+    img = cache["base_img"] * np.float32(bouquet_fade)
+    if lamp_fade > 0.01:
+        img = img + cache["lamp_img"] * np.float32(lamp_fade)
+    kind = cache["base_kind"].copy()
+
+    if sky_fade > 0.01:
+        free_sky = kind == 0
+        img[free_sky] += cache["sky_img"][free_sky] * np.float32(sky_fade)
+        sky_mask = free_sky & (cache["sky_kind"] > 0)
+        kind[sky_mask] = cache["sky_kind"][sky_mask]
+
+    if drift_fade > 0.01:
+        d_mask = cache["drift_kind"] > 0
+        img[d_mask] = img[d_mask] * np.float32(1.0 - drift_fade) + cache["drift_img"][d_mask] * np.float32(drift_fade)
+        kind[d_mask] = cache["drift_kind"][d_mask]
+
+    # Twinkling star sparkles using the script's original _star() method
+    spark_fade = _smooth(3.2, 5.0, t_sec)
+    if spark_fade > 0.01 and sparkles_spec and hasattr(scene, "_star"):
+        scene.image = img.reshape(-1, 3)
+        scene.kind = kind.reshape(-1)
+        for idx, (sx, sy, s_reach, s_light) in enumerate(sparkles_spec):
+            twinkle = 0.58 + 0.42 * math.sin(t_sec * 2.5 + idx * 1.65)
+            pos = np.array([sx, sy], np.float32) * scene.k + scene.shift
+            scene._star(float(pos[0]), float(pos[1]), float(s_reach), float(s_light) * spark_fade * twinkle, sparkle_color)
+        img = scene.image.reshape(h, w, 3)
+        kind = scene.kind.reshape(h, w)
+
+    return _finish_painter_surface(painter, img, kind, bg_color, glow_tint, show_glow)
+
 def _compose_painter_art_at(t_sec, show_glow=True):
     """
     Renders unchanged Painter/Scene Python objects at time t_sec (0..15s),
-    supporting both peony-style and starlit rose-bouquet Painter scripts
-    while suppressing hardcoded in-canvas HUD/watermark text.
+    supporting peony-style, 5-channel firework rose bouquet, 3-channel
+    starlit rose bouquet, and tulip lantern bouquet Painter scripts while
+    suppressing _draw_hud text.
     """
     painter = _STATE["painter"]
     ns = _STATE["ns"]
@@ -753,14 +990,31 @@ def _compose_painter_art_at(t_sec, show_glow=True):
                      "_paper", "_ribbon", "_sparkle")
     )
 
-    has_rose_parts = (not has_peony_parts) and all(
+    has_firework_rose_parts = (not has_peony_parts) and all(
         hasattr(scene, attr)
         for attr in ("roses", "back", "front", "skirt", "stems", "lower_stems",
-                     "leaves", "bow", "stamp")
+                     "leaves", "bow", "stamp", "halo", "_backdrop")
     )
 
-    if has_rose_parts:
+    if has_firework_rose_parts:
         return _compose_rose_painter_art_at(t_sec, show_glow=show_glow)
+
+    has_starlit_rose_parts = (not has_peony_parts) and all(
+        hasattr(scene, attr)
+        for attr in ("roses", "buds", "tails", "back", "front", "skirt", "stems",
+                     "lower_stems", "leaves", "bow", "_sky", "_dapple", "_petals")
+    )
+
+    if has_starlit_rose_parts:
+        return _compose_starlit_rose_art_at(t_sec, show_glow=show_glow)
+
+    has_tulip_parts = (not has_peony_parts) and all(
+        hasattr(scene, attr)
+        for attr in ("tulips", "_gather", "_shade", "_ribbon", "_lean", "_sky", "_drift")
+    )
+
+    if has_tulip_parts:
+        return _compose_tulip_art_at(t_sec, show_glow=show_glow)
 
     # Unknown Painter layout fallback: cache clean HUD-free render and apply smooth reveal + breathing glow
     if not has_peony_parts:
