@@ -32,7 +32,7 @@ async function _cachedFetch(input, init) {
   }
   try {
     const cache = await caches.open(PYODIDE_CACHE_NAME);
-    const cached = await cache.match(url);
+    const cached = await cache.match(url, { ignoreVary: true });
     if (cached) return cached;
     const res = await _origFetch(input, init);
     if (res && res.ok && res.type !== 'opaque') {
@@ -836,9 +836,26 @@ async function ensurePyodide() {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    postProgress('loading-runtime', 'جارٍ تشغيل بيئة بايثون وتحميل المكتبات…', 12);
+    let isWarmCache = false;
+    if (typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open(PYODIDE_CACHE_NAME);
+        const keys = await cache.keys();
+        isWarmCache = keys.some((req) => req.url.includes('numpy') || req.url.includes('pyodide.asm.wasm'));
+      } catch {
+        isWarmCache = false;
+      }
+    }
 
-    // Start fetching fonts immediately in parallel with Pyodide runtime + wheel downloads
+    postProgress(
+      'loading-runtime',
+      isWarmCache
+        ? 'جارٍ تشغيل بيئة بايثون من ذاكرة المتصفح…'
+        : 'جارٍ تشغيل بيئة بايثون وتحميل المكتبات (للمرة الأولى)…',
+      15
+    );
+
+    // Start fetching fonts immediately in parallel with Pyodide runtime + wheel startup
     const fontsPromise = Promise.all([
       _cachedFetch(FONT_REGULAR_PATH, { cache: 'force-cache' }).then((r) =>
         r.ok ? r.arrayBuffer().then((b) => new Uint8Array(b)) : null
@@ -855,7 +872,13 @@ async function ensurePyodide() {
     ]);
 
     importScripts(`${PYODIDE_INDEX_URL}pyodide.js`);
-    postProgress('loading-packages', 'جارٍ تحميل مكتبتَي numpy و pillow…', 35);
+    postProgress(
+      'loading-packages',
+      isWarmCache
+        ? 'جارٍ تفعيل مكتبتَي numpy و pillow من الذاكرة المحلية…'
+        : 'جارٍ تحميل مكتبتَي numpy و pillow (للمرة الأولى فقط)…',
+      40
+    );
     const [py, fontBuffers] = await Promise.all([
       self.loadPyodide({
         indexURL: PYODIDE_INDEX_URL,

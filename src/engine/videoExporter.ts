@@ -536,7 +536,7 @@ export async function exportPyodideVideo({
   }
 
   const putFrameOnCanvas = (rgba: Uint8ClampedArray, w: number, h: number) => {
-    const imgData = new ImageData(new Uint8ClampedArray(rgba), w, h);
+    const imgData = new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, w, h);
     ctx.putImageData(imgData, 0, 0);
   };
 

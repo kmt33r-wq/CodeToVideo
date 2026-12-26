@@ -85,6 +85,7 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [isLooping, setIsLooping] = useState<boolean>(true);
   const [isEngineReady, setIsEngineReady] = useState<boolean>(false);
+  const [isBakedVideoActive, setIsBakedVideoActive] = useState<boolean>(false);
 
   const [importOpen, setImportOpen] = useState<boolean>(false);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
@@ -129,9 +130,9 @@ export default function App() {
     }
   }, [savedPresets]);
 
-  // Playback loop (waits until Pyodide finishes compiling the scene so animation begins at 0.0s)
+  // Playback loop (waits until Pyodide finishes compiling; yields to native <video> when baked preview is active)
   useEffect(() => {
-    if (!isPlaying || exportOpen || !isEngineReady) {
+    if (!isPlaying || exportOpen || !isEngineReady || isBakedVideoActive) {
       lastTickRef.current = null;
       return;
     }
@@ -168,7 +169,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, isLooping, config.duration, config.speed, exportOpen, isEngineReady]);
+  }, [isPlaying, isLooping, config.duration, config.speed, exportOpen, isEngineReady, isBakedVideoActive]);
 
   // Keyboard shortcut: Space toggles playback outside text inputs
   useEffect(() => {
@@ -251,6 +252,12 @@ export default function App() {
   }, []);
   const handleSeek = useCallback((sec: number) => setCurrentTime(sec), []);
   const handleToggleLoop = useCallback(() => setIsLooping((l) => !l), []);
+  const handleVideoTimeSync = useCallback((sec: number, ended?: boolean) => {
+    setCurrentTime(sec);
+    if (ended) {
+      setIsPlaying(false);
+    }
+  }, []);
 
   const handleReplay = useCallback(() => {
     setCurrentTime(0);
@@ -411,6 +418,8 @@ export default function App() {
                   onSeek={handleSeek}
                   onToggleLoop={handleToggleLoop}
                   onReadyChange={setIsEngineReady}
+                  onBakedModeChange={setIsBakedVideoActive}
+                  onVideoTimeSync={handleVideoTimeSync}
                 />
                 <CodePanel
                   code={pythonCode}
@@ -457,6 +466,8 @@ export default function App() {
                     onSeek={handleSeek}
                     onToggleLoop={handleToggleLoop}
                     onReadyChange={setIsEngineReady}
+                    onBakedModeChange={setIsBakedVideoActive}
+                    onVideoTimeSync={handleVideoTimeSync}
                   />
                 </div>
               </>
@@ -478,6 +489,8 @@ export default function App() {
                 onSeek={handleSeek}
                 onToggleLoop={handleToggleLoop}
                 onReadyChange={setIsEngineReady}
+                onBakedModeChange={setIsBakedVideoActive}
+                onVideoTimeSync={handleVideoTimeSync}
               />
             )}
 

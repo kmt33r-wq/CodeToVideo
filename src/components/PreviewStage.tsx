@@ -1,5 +1,5 @@
-import { AlertTriangle, Camera, Pause, Play, Repeat, RotateCcw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Camera, Download, Film, Pause, Play, Repeat, RotateCcw, Zap } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatTime } from '../engine/math';
 import {
   drawBitmapToCanvas,
@@ -7,7 +7,11 @@ import {
   pyodideClient,
   type PyodideProgress,
 } from '../engine/pyodideClient';
-import { downloadCanvasElementPng } from '../engine/videoExporter';
+import {
+  downloadCanvasElementPng,
+  exportPyodideVideo,
+  type ExportProgress,
+} from '../engine/videoExporter';
 import type { AnimationConfig } from '../types/studio';
 
 const PREVIEW_FPS = 24;
@@ -18,6 +22,17 @@ function getMaxCacheFrames(): number {
     return 72;
   }
   return 180;
+}
+
+interface BakedVideoState {
+  url: string;
+  filename: string;
+  fps: number;
+  width: number;
+  height: number;
+  mimeType: string;
+  extension: 'mp4' | 'webm';
+  configKey: string;
 }
 
 interface PreviewStageProps {
@@ -33,6 +48,8 @@ interface PreviewStageProps {
   onSeek: (sec: number) => void;
   onToggleLoop: () => void;
   onReadyChange?: (ready: boolean) => void;
+  onBakedModeChange?: (active: boolean) => void;
+  onVideoTimeSync?: (sec: number, ended?: boolean) => void;
 }
 
 export function PreviewStage({
@@ -48,13 +65,29 @@ export function PreviewStage({
   onSeek,
   onToggleLoop,
   onReadyChange,
+  onBakedModeChange,
+  onVideoTimeSync,
 }: PreviewStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const [pyProgress, setPyProgress] = useState<PyodideProgress>(() => pyodideClient.getProgress());
   const [sceneReady, setSceneReady] = useState(() =>
     pythonCode.trim() ? pyodideClient.isScriptLoaded(pythonCode, scriptFilename, 420, 560) : false
   );
   const [pyError, setPyError] = useState<string | null>(null);
+
+  // Smooth hardware-decoded MP4 preview state (locked 60 FPS / 30 FPS playback)
+  const [bakedVideo, setBakedVideo] = useState<BakedVideoState | null>(null);
+  const [showBaked, setShowBaked] = useState(false);
+  const [isBaking, setIsBaking] = useState(false);
+  const [bakeFps, setBakeFps] = useState(60);
+  const [bakeProgress, setBakeProgress] = useState<ExportProgress | null>(null);
+  const [bakeEtaSec, setBakeEtaSec] = useState<number | null>(null);
+  const [bakeError, setBakeError] = useState<string | null>(null);
+
+  const bakedConfigKey = `${codeVersion}:${config.width}x${config.height}:${config.duration}:${config.signature}:${config.showCodeScroll !== false}:${config.showGlow}`;
+  const isBakedValid = Boolean(bakedVideo && bakedVideo.configKey === bakedConfigKey);
+  const isBakedActive = showBaked && isBakedValid;
 
   const inFlightRef = useRef(false);
   const pendingRenderRef = useRef<{
@@ -73,8 +106,15 @@ export function PreviewStage({
   const frameCacheRef = useRef<Map<string, ImageBitmap>>(new Map());
   const isPlayingRef = useRef(isPlaying);
   const isLoopingRef = useRef(isLooping);
+  const isBakingRef = useRef(isBaking);
+  const isBakedActiveRef = useRef(isBakedActive);
   const pyErrorRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const bakeAbortRef = useRef<AbortController | null>(null);
+  const bakeStartMsRef = useRef<number>(0);
+  const bakedUrlRef = useRef<string | null>(null);
+  const bakedConfigKeyRef = useRef<string>(bakedConfigKey);
+  const lastReportedVideoTimeRef = useRef<number>(0);
 
   useEffect(() => {
     pyErrorRef.current = pyError;
@@ -88,6 +128,25 @@ export function PreviewStage({
     isLoopingRef.current = isLooping;
   }, [isLooping]);
 
+  useEffect(() => {
+    isBakingRef.current = isBaking;
+  }, [isBaking]);
+
+  useEffect(() => {
+    isBakedActiveRef.current = isBakedActive;
+    onBakedModeChange?.(isBakedActive);
+  }, [isBakedActive, onBakedModeChange]);
+
+  useEffect(() => {
+    return () => {
+      onBakedModeChange?.(false);
+    };
+  }, [onBakedModeChange]);
+
+  useEffect(() => {
+    bakedConfigKeyRef.current = bakedConfigKey;
+  }, [bakedConfigKey]);
+
   const clearFrameCache = () => {
     frameCacheRef.current.forEach((bmp) => {
       try {
@@ -99,11 +158,45 @@ export function PreviewStage({
     frameCacheRef.current.clear();
   };
 
+  const revokeBakedUrl = useCallback(() => {
+    if (bakedUrlRef.current) {
+      URL.revokeObjectURL(bakedUrlRef.current);
+      bakedUrlRef.current = null;
+    }
+  }, []);
+
+  // Invalidate baked video when script or visual output settings change
+  useEffect(() => {
+    if (bakeAbortRef.current) {
+      bakeAbortRef.current.abort();
+      bakeAbortRef.current = null;
+      isBakingRef.current = false;
+      setIsBaking(false);
+      setBakeProgress(null);
+      setBakeEtaSec(null);
+    }
+    setBakedVideo((prev) => {
+      if (prev && prev.configKey !== bakedConfigKey) {
+        if (bakedUrlRef.current === prev.url) {
+          URL.revokeObjectURL(prev.url);
+          bakedUrlRef.current = null;
+        }
+        return null;
+      }
+      return prev;
+    });
+    setShowBaked((prev) => (prev && bakedVideo && bakedVideo.configKey === bakedConfigKey ? prev : false));
+    setBakeError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bakedConfigKey]);
+
   useEffect(() => {
     return () => {
       clearFrameCache();
+      bakeAbortRef.current?.abort();
+      revokeBakedUrl();
     };
-  }, []);
+  }, [revokeBakedUrl]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -158,10 +251,68 @@ export function PreviewStage({
     };
   }, [pythonCode, scriptFilename, codeVersion, onReadyChange]);
 
-  // Single-flight frame pump with bounded LRU ImageBitmap cache & 1-frame lookahead prefetch
-  // Live preview caps longest edge to 640px for silky smooth playback (MP4 export stays full res).
+  // Synchronize native <video> element playback state with studio controls
   useEffect(() => {
-    if (!sceneReady) return;
+    const video = videoRef.current;
+    if (!isBakedActive || !video) return;
+    video.loop = isLooping;
+    video.playbackRate = config.speed || 1;
+    if (isPlaying) {
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          // Ignore autoplay interruption when user switches tabs/scrubs
+        });
+      }
+    } else {
+      video.pause();
+    }
+  }, [isBakedActive, isPlaying, isLooping, config.speed, bakedVideo?.url]);
+
+  // Sync user scrubs & Restart into the native <video> element without fighting normal playback
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!isBakedActive || !video) return;
+    const isRestart = currentTime === 0 && video.currentTime > 0.1;
+    const isExternalSeek = Math.abs(currentTime - lastReportedVideoTimeRef.current) > 0.12;
+    if (isRestart || isExternalSeek) {
+      const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : config.duration;
+      try {
+        video.currentTime = Math.min(maxDur, Math.max(0, currentTime));
+        lastReportedVideoTimeRef.current = video.currentTime;
+      } catch {
+        // Ignore seek before metadata loads
+      }
+    }
+  }, [isBakedActive, currentTime, config.duration]);
+
+  // Smoothly push native <video> playhead back to App.tsx scrubber (throttled ~20 Hz to avoid React overhead)
+  useEffect(() => {
+    if (!isBakedActive || !onVideoTimeSync) return;
+    let rafId = 0;
+    let lastEmitMs = 0;
+
+    const tick = (now: number) => {
+      const video = videoRef.current;
+      if (video && now - lastEmitMs >= 50) {
+        lastEmitMs = now;
+        const t = video.currentTime;
+        if (Math.abs(t - lastReportedVideoTimeRef.current) >= 0.015) {
+          lastReportedVideoTimeRef.current = t;
+          onVideoTimeSync(Math.min(config.duration, t), false);
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isBakedActive, config.duration, onVideoTimeSync]);
+
+  // Single-flight live Pyodide frame pump with bounded LRU ImageBitmap cache & non-blocking bitmap encoding
+  // Live preview caps longest edge to 640px; baked MP4 preview runs at full resolution via hardware decoder.
+  useEffect(() => {
+    if (!sceneReady || isBaking || isBakedActive) return;
     const maxDim = Math.max(config.width, config.height);
     const previewScale = maxDim > PREVIEW_MAX_EDGE ? PREVIEW_MAX_EDGE / maxDim : 1;
     const previewW = Math.max(2, Math.round((config.width * previewScale) / 2) * 2);
@@ -187,7 +338,6 @@ export function PreviewStage({
     const cache = frameCacheRef.current;
     const cachedBitmap = cache.get(frameKey);
     if (cachedBitmap) {
-      // Refresh LRU order
       cache.delete(frameKey);
       cache.set(frameKey, cachedBitmap);
       const canvas = canvasRef.current;
@@ -196,7 +346,6 @@ export function PreviewStage({
       }
       lastRenderedKeyRef.current = frameKey;
       if (pyErrorRef.current) setPyError(null);
-      // Warm next frame proactively in the background while worker is idle
       if (isPlayingRef.current && !inFlightRef.current && !pendingRenderRef.current) {
         let nextT = quantizedT + step;
         if (nextT >= config.duration) {
@@ -266,7 +415,9 @@ export function PreviewStage({
     };
 
     const flush = async () => {
-      if (inFlightRef.current || !pendingRenderRef.current) return;
+      if (inFlightRef.current || !pendingRenderRef.current || isBakingRef.current || isBakedActiveRef.current) {
+        return;
+      }
       const next = pendingRenderRef.current;
       pendingRenderRef.current = null;
       inFlightRef.current = true;
@@ -282,9 +433,16 @@ export function PreviewStage({
           showCode: next.showCode,
           showGlow: next.showGlow,
         });
-        if (!mountedRef.current || cacheNamespaceRef.current !== reqNamespace) return;
+        if (
+          !mountedRef.current ||
+          cacheNamespaceRef.current !== reqNamespace ||
+          isBakingRef.current ||
+          isBakedActiveRef.current
+        ) {
+          return;
+        }
 
-        // Draw immediately unless this was strictly a background prefetch
+        // Paint immediately to the visible canvas
         if (!next.isPrefetch) {
           const canvas = canvasRef.current;
           if (canvas) {
@@ -294,7 +452,7 @@ export function PreviewStage({
           if (pyErrorRef.current) setPyError(null);
         }
 
-        // Convert to GPU ImageBitmap in background for instant looping & scrubbing
+        // Encode GPU ImageBitmap asynchronously WITHOUT blocking the next Pyodide worker frame
         if (typeof createImageBitmap === 'function') {
           try {
             const imgData = new ImageData(
@@ -302,22 +460,29 @@ export function PreviewStage({
               frame.width,
               frame.height
             );
-            const bmp = await createImageBitmap(imgData);
-            if (!mountedRef.current || cacheNamespaceRef.current !== reqNamespace) {
-              bmp.close();
-              return;
-            }
-            storeBitmap(next.cacheKey, bmp);
+            createImageBitmap(imgData)
+              .then((bmp) => {
+                if (!mountedRef.current || cacheNamespaceRef.current !== reqNamespace) {
+                  bmp.close();
+                  return;
+                }
+                storeBitmap(next.cacheKey, bmp);
+              })
+              .catch(() => {
+                // Ignore bitmap conversion errors on restricted devices
+              });
           } catch {
-            // Ignore bitmap conversion errors on restricted devices
+            // Ignore ImageData errors on restricted devices
           }
         }
 
-        // If playback is running and queue is empty, prefetch the upcoming frame ahead of VSync
+        // Prefetch the upcoming frame immediately while the main thread stays free
         if (
           mountedRef.current &&
           isPlayingRef.current &&
           !pendingRenderRef.current &&
+          !isBakingRef.current &&
+          !isBakedActiveRef.current &&
           cacheNamespaceRef.current === reqNamespace
         ) {
           let lookT = next.t + step;
@@ -341,12 +506,17 @@ export function PreviewStage({
         }
       } catch (err) {
         if (!mountedRef.current) return;
-        if (!next.isPrefetch) {
+        if (!next.isPrefetch && !isBakingRef.current) {
           setPyError(err instanceof Error ? err.message : String(err));
         }
       } finally {
         inFlightRef.current = false;
-        if (pendingRenderRef.current && mountedRef.current) {
+        if (
+          pendingRenderRef.current &&
+          mountedRef.current &&
+          !isBakingRef.current &&
+          !isBakedActiveRef.current
+        ) {
           void flush();
         }
       }
@@ -355,6 +525,8 @@ export function PreviewStage({
     void flush();
   }, [
     sceneReady,
+    isBaking,
+    isBakedActive,
     currentTime,
     config.duration,
     config.width,
@@ -365,30 +537,193 @@ export function PreviewStage({
     codeVersion,
   ]);
 
-  const totalFrames = Math.max(1, Math.round(config.duration * config.fps));
-  const currentFrame = Math.min(totalFrames, Math.round(currentTime * config.fps));
+  const handleCancelBake = useCallback(() => {
+    bakeAbortRef.current?.abort();
+    bakeAbortRef.current = null;
+    isBakingRef.current = false;
+    setIsBaking(false);
+    setBakeProgress(null);
+    setBakeEtaSec(null);
+    setBakeError(null);
+  }, []);
+
+  const startBake = useCallback(
+    async (targetFps: number) => {
+      if (!sceneReady || !pythonCode.trim()) return;
+      bakeAbortRef.current?.abort();
+      pendingRenderRef.current = null;
+      isBakingRef.current = true;
+      setIsBaking(true);
+      setBakeFps(targetFps);
+      setBakeError(null);
+      setBakeEtaSec(null);
+      setShowBaked(false);
+
+      const reqKey = bakedConfigKeyRef.current;
+      const totalFrames = Math.max(1, Math.round(targetFps * config.duration));
+      setBakeProgress({
+        frame: 0,
+        totalFrames,
+        seconds: 0,
+        percent: 0,
+        statusText: `جارٍ تجهيز معاينة ${targetFps} fps…`,
+      });
+      bakeStartMsRef.current = performance.now();
+
+      const controller = new AbortController();
+      bakeAbortRef.current = controller;
+
+      try {
+        const exported = await exportPyodideVideo({
+          config: { ...config, fps: targetFps },
+          sourceCode: pythonCode,
+          filename: scriptFilename,
+          bitrateMbps: targetFps >= 60 ? 8 : 6,
+          artWidth: 420,
+          artHeight: 560,
+          signal: controller.signal,
+          onProgress: (p) => {
+            if (!mountedRef.current || controller.signal.aborted) return;
+            setBakeProgress(p);
+            if (p.frame >= 6 && p.frame < p.totalFrames) {
+              const elapsedSec = (performance.now() - bakeStartMsRef.current) / 1000;
+              if (elapsedSec > 0.25) {
+                const fpsRate = p.frame / elapsedSec;
+                const remSec = Math.max(1, Math.round((p.totalFrames - p.frame) / Math.max(0.1, fpsRate)));
+                setBakeEtaSec(remSec);
+              }
+            } else if (p.frame >= p.totalFrames) {
+              setBakeEtaSec(null);
+            }
+          },
+        });
+
+        if (!mountedRef.current || controller.signal.aborted || bakedConfigKeyRef.current !== reqKey) {
+          URL.revokeObjectURL(exported.url);
+          return;
+        }
+
+        revokeBakedUrl();
+        bakedUrlRef.current = exported.url;
+        setBakedVideo({
+          url: exported.url,
+          filename: exported.filename,
+          fps: targetFps,
+          width: config.width,
+          height: config.height,
+          mimeType: exported.format.mimeType,
+          extension: exported.format.extension,
+          configKey: reqKey,
+        });
+        lastReportedVideoTimeRef.current = 0;
+        setShowBaked(true);
+        onVideoTimeSync?.(0, false);
+        if (!isPlayingRef.current) {
+          onTogglePlay();
+        }
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError' && mountedRef.current) {
+          setBakeError(err instanceof Error ? err.message : 'تعذّر تجهيز الفيديو السلس.');
+        }
+      } finally {
+        if (bakeAbortRef.current === controller) {
+          bakeAbortRef.current = null;
+        }
+        if (mountedRef.current) {
+          isBakingRef.current = false;
+          setIsBaking(false);
+          setBakeEtaSec(null);
+        }
+      }
+    },
+    [sceneReady, pythonCode, config, scriptFilename, revokeBakedUrl, onVideoTimeSync, onTogglePlay]
+  );
+
+  const handleDownloadBaked = () => {
+    if (!bakedVideo) return;
+    const a = document.createElement('a');
+    a.href = bakedVideo.url;
+    a.download = bakedVideo.filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const handleCapturePng = () => {
+    const filename = `${baseName}_frame_${currentTime.toFixed(1)}s.png`;
+    if (isBakedActive && videoRef.current) {
+      const video = videoRef.current;
+      const vw = video.videoWidth || config.width;
+      const vh = video.videoHeight || config.height;
+      const snapCanvas = document.createElement('canvas');
+      snapCanvas.width = vw;
+      snapCanvas.height = vh;
+      const ctx = snapCanvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, vw, vh);
+        downloadCanvasElementPng(snapCanvas, filename);
+        return;
+      }
+    }
+    downloadCanvasElementPng(canvasRef.current, filename);
+  };
+
+  const readoutFps = isBakedActive && bakedVideo ? bakedVideo.fps : config.fps;
+  const totalFrames = Math.max(1, Math.round(config.duration * readoutFps));
+  const currentFrame = Math.min(totalFrames, Math.round(currentTime * readoutFps));
   const aspectRatio = `${config.width} / ${config.height}`;
   const baseName = scriptFilename.replace(/\.py$/i, '') || config.template;
 
   return (
     <main className="flex-1 min-w-0 min-h-0 bg-[#090a0c] flex flex-col justify-between overflow-hidden">
-      {/* Subtle quiet metadata row above canvas (unboxed, zero pills) */}
-      <div className="hidden lg:flex items-center justify-between px-6 py-2.5 border-b border-[#191c22] text-xs text-[#989ca6] shrink-0">
+      {/* Stage header bar — visible on mobile and desktop with direct 60 FPS hardware preview trigger */}
+      <div className="flex items-center justify-between gap-2 px-3 sm:px-5 lg:px-6 py-2 border-b border-[#191c22] text-xs text-[#989ca6] shrink-0">
         <div className="flex items-center gap-2 min-w-0" dir="ltr">
-          <span className="font-mono text-[#e4e3df] truncate">{scriptFilename}</span>
+          <span className="hidden lg:inline font-mono text-[#e4e3df] truncate">{scriptFilename}</span>
+          <span className="font-mono tabular-nums text-[11px] lg:text-xs text-[#989ca6] whitespace-nowrap">
+            {config.width}×{config.height} · {isBakedActive && bakedVideo ? `${bakedVideo.fps} fps` : `${config.fps} fps`}
+          </span>
         </div>
-        <div className="flex items-center gap-2 font-mono tabular-nums shrink-0" dir="ltr">
-          <span>
-            {config.width}×{config.height}
-          </span>
-          <span aria-hidden="true" className="text-[#4a4f5b]">
-            ·
-          </span>
-          <span>{config.fps} fps</span>
-          <span aria-hidden="true" className="text-[#4a4f5b]">
-            ·
-          </span>
-          <span>{config.duration}s</span>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {isBakedActive && bakedVideo ? (
+            <>
+              <button
+                type="button"
+                onClick={handleDownloadBaked}
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md bg-[#181b21] hover:bg-[#232730] border border-[#2a2f3a] text-[11px] font-medium text-[#f3f2ee] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3 h-3 text-[#d9587a]" />
+                MP4 ({bakedVideo.fps}fps)
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowBaked(false)}
+                className="h-7 px-2.5 inline-flex items-center gap-1 rounded-md text-[11px] text-[#989ca6] hover:text-[#f3f2ee] hover:bg-[#181b21] border border-transparent hover:border-[#232730] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                معاينة حيّة
+              </button>
+            </>
+          ) : isBakedValid && bakedVideo && !isBaking ? (
+            <button
+              type="button"
+              onClick={() => setShowBaked(true)}
+              className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md bg-[#d9587a]/15 hover:bg-[#d9587a]/25 border border-[#d9587a]/50 text-[11px] font-medium text-[#f7b2c5] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Film className="w-3 h-3" />
+              عودة لفيديو {bakedVideo.fps} fps
+            </button>
+          ) : !isBaking ? (
+            <button
+              type="button"
+              onClick={() => void startBake(60)}
+              disabled={!sceneReady || Boolean(pyError)}
+              className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md bg-[#d9587a]/15 hover:bg-[#d9587a]/25 disabled:opacity-40 border border-[#d9587a]/50 text-[11px] font-medium text-[#f7c5d3] transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              <Zap className="w-3 h-3 text-[#d9587a]" />
+              تشغيل سلس 60 fps
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -402,11 +737,32 @@ export function PreviewStage({
             width: config.width > config.height ? '100%' : 'auto',
           }}
         >
+          {/* Live Pyodide Canvas */}
           <canvas
             ref={canvasRef}
             onClick={onTogglePlay}
-            className="w-full h-full block cursor-pointer"
+            className={`w-full h-full block cursor-pointer ${isBakedActive ? 'hidden' : ''}`}
           />
+
+          {/* Hardware-decoded 60 FPS / 30 FPS MP4 Video Layer */}
+          {isBakedActive && bakedVideo && (
+            <video
+              ref={videoRef}
+              src={bakedVideo.url}
+              autoPlay={isPlaying}
+              loop={isLooping}
+              muted
+              playsInline
+              onClick={onTogglePlay}
+              onEnded={() => {
+                if (!isLoopingRef.current) {
+                  lastReportedVideoTimeRef.current = config.duration;
+                  onVideoTimeSync?.(config.duration, true);
+                }
+              }}
+              className="w-full h-full block cursor-pointer object-contain bg-black"
+            />
+          )}
 
           {/* Quiet minimal loading overlay while Pyodide initializes */}
           {!sceneReady && !pyError && (
@@ -423,6 +779,66 @@ export function PreviewStage({
               <p className="text-[11px] font-mono text-[#989ca6] tabular-nums" dir="ltr">
                 {Math.max(0, Math.min(100, Math.round(pyProgress.percent || 0)))}%
               </p>
+            </div>
+          )}
+
+          {/* Baking progress overlay for locked 60 FPS / 30 FPS playback */}
+          {isBaking && bakeProgress && (
+            <div className="absolute inset-0 bg-[#000000]/90 flex flex-col items-center justify-center p-5 text-center gap-3">
+              <p className="text-xs font-medium text-[#f3f2ee]">
+                جارٍ تجهيز فيديو سلس ({bakeFps} fps)
+              </p>
+              <div className="w-48 h-1.5 rounded-full bg-[#232730] overflow-hidden">
+                <div
+                  className="h-full bg-[#d9587a] transition-all duration-150"
+                  style={{ width: `${Math.max(3, bakeProgress.percent)}%` }}
+                />
+              </div>
+              <div className="flex items-center gap-2 text-[11px] font-mono text-[#989ca6] tabular-nums" dir="ltr">
+                <span>{bakeProgress.percent}%</span>
+                <span>·</span>
+                <span>
+                  {bakeProgress.frame} / {bakeProgress.totalFrames}
+                </span>
+                {bakeEtaSec !== null && (
+                  <>
+                    <span>·</span>
+                    <span>~{bakeEtaSec}s</span>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                {bakeFps === 60 && (
+                  <button
+                    type="button"
+                    onClick={() => void startBake(30)}
+                    className="h-8 px-3 rounded-md bg-[#181b21] hover:bg-[#232730] border border-[#2a2f3a] text-[11px] text-[#e4e3df] transition-colors cursor-pointer"
+                  >
+                    30 fps (أسرع)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleCancelBake}
+                  className="h-8 px-3 rounded-md bg-[#111317] hover:bg-[#232730] border border-[#232730] text-[11px] text-[#989ca6] hover:text-[#f3f2ee] transition-colors cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Bake error banner */}
+          {bakeError && !isBaking && (
+            <div className="absolute inset-x-3 bottom-3 rounded-md bg-[#211316]/95 border border-[#4a262c] px-3 py-2 text-[11px] text-[#f2c9cf] flex items-center justify-between gap-2">
+              <span className="truncate">{bakeError}</span>
+              <button
+                type="button"
+                onClick={() => setBakeError(null)}
+                className="text-[#f2c9cf] hover:text-white underline shrink-0 cursor-pointer"
+              >
+                إخفاء
+              </button>
             </div>
           )}
 
@@ -453,7 +869,7 @@ export function PreviewStage({
             type="range"
             min={0}
             max={config.duration}
-            step={1 / config.fps}
+            step={1 / readoutFps}
             value={Math.min(config.duration, currentTime)}
             onChange={(e) => onSeek(Number(e.target.value))}
             aria-label="شريط التوقيت"
@@ -506,13 +922,8 @@ export function PreviewStage({
             </span>
             <button
               type="button"
-              onClick={() =>
-                downloadCanvasElementPng(
-                  canvasRef.current,
-                  `${baseName}_frame_${currentTime.toFixed(1)}s.png`
-                )
-              }
-              disabled={!sceneReady}
+              onClick={handleCapturePng}
+              disabled={!sceneReady && !isBakedActive}
               aria-label="تنزيل لقطة PNG"
               className="h-10 px-3 inline-flex items-center gap-1.5 text-xs text-[#f3f2ee] disabled:opacity-40 bg-[#181b21] border border-[#2a2f3a] rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
@@ -529,13 +940,8 @@ export function PreviewStage({
           </span>
           <button
             type="button"
-            onClick={() =>
-              downloadCanvasElementPng(
-                canvasRef.current,
-                `${baseName}_frame_${currentTime.toFixed(1)}s.png`
-              )
-            }
-            disabled={!sceneReady}
+            onClick={handleCapturePng}
+            disabled={!sceneReady && !isBakedActive}
             title="تنزيل لقطة PNG"
             className="h-9 inline-flex items-center gap-1.5 px-3 text-xs text-[#d6d7dc] hover:text-[#f3f2ee] disabled:opacity-40 bg-[#090a0c] hover:bg-[#181b21] border border-[#232730] rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
           >
