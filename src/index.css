@@ -1,0 +1,161 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Readex Pro", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --studio-bg: #090a0c;
+  --studio-surface: #111317;
+  --studio-elevated: #181b21;
+  --studio-border: #232730;
+  --studio-border-strong: #323744;
+  --studio-text: #f3f2ee;
+  --studio-muted: #989ca6;
+  --studio-dim: #646974;
+  --studio-accent: #d9587a;
+  --studio-accent-hover: #e56a8b;
+  --studio-danger: #e56372;
+  --studio-success: #4dbb86;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  min-height: 100dvh;
+  background-color: var(--studio-bg);
+  color: var(--studio-text);
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
+}
+
+/* Crisp safe-area utilities for Android gesture bar & display cutouts */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* Quiet minimal scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #272b36;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #383e4d;
+}
+
+/* Accessible hairline range slider with generous Android touch hitbox */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 28px;
+  background: transparent;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].studio-slider::-webkit-slider-runnable-track {
+  height: 3px;
+  background: #2a2f3a;
+  border-radius: 9999px;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7.5px;
+  border-radius: 9999px;
+  background: var(--studio-text);
+  border: 2px solid var(--studio-accent);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover,
+input[type="range"].studio-slider:active::-webkit-slider-thumb {
+  transform: scale(1.16);
+  background: var(--studio-accent);
+}
+
+input[type="range"].studio-slider::-moz-range-track {
+  height: 3px;
+  background: #2a2f3a;
+  border-radius: 9999px;
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: var(--studio-text);
+  border: 2px solid var(--studio-accent);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease;
+}
+
+@media (min-width: 1024px) {
+  input[type="range"].studio-slider {
+    height: 20px;
+  }
+  input[type="range"].studio-slider::-webkit-slider-thumb {
+    width: 14px;
+    height: 14px;
+    margin-top: -5.5px;
+  }
+  input[type="range"].studio-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+/* Smooth crisp transitions */
+.sheet-enter {
+  animation: sheetSlideUp 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes sheetSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

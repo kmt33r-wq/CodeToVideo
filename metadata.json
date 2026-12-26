@@ -1,0 +1,6 @@
+{
+  "name": "Athar Studio",
+  "description": "استوديو تصميم وتشغيل أكواد الرسوم المتحركة بلغة بايثون وتصديرها كفيديو مباشرة من المتصفح، مع قوالب باقات وأشكال جاهزة وتوليد كود Python قابل للتشغيل.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
