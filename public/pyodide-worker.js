@@ -358,6 +358,7 @@ _STATE = {
     "anchor_start": 0,
     "anchor_slice": [],
     "anchor_total_chars": 0,
+    "rose_cache": None,
 }
 
 def _smooth(a, b, x):
@@ -428,12 +429,14 @@ def _load_template(code, filename="template.py", art_w=540, art_h=720):
     _STATE["painter"] = None
     _STATE["panel_cache_key"] = None
     _STATE["panel_cache_img"] = None
+    _STATE["rose_cache"] = None
 
     # Precompute code-window anchor lines once per script load
     total_lines = len(lines)
     start_line = 0
     for marker in (
         "def build_peony",
+        "def build_rose",
         "def build_wing_sprite",
         "def build_sakura_blossom",
         "def build_lotus_layer",
@@ -462,6 +465,9 @@ def _load_template(code, filename="template.py", art_w=540, art_h=720):
 
     if "Painter" in ns:
         painter = ns["Painter"](int(art_w), int(art_h))
+        # Suppress hardcoded in-canvas HUD/watermarks (e.g. "diamondart.dev / bloom 100% / letters ...")
+        if hasattr(painter, "_draw_hud"):
+            painter._draw_hud = lambda *args, **kwargs: None
         _STATE["painter"] = painter
         _STATE["mode"] = "painter"
         return {"mode": "painter", "username": str(ns.get("USERNAME", "ahm3d.dev"))}
@@ -472,29 +478,302 @@ def _load_template(code, filename="template.py", art_w=540, art_h=720):
 
     raise RuntimeError("يجب أن يحتوي ملف بايثون على دالة art(t) أو render_frame(frame) أو كلاس Painter.")
 
+def _finish_painter_surface(painter, image, kind, bg_color, glow_tint, show_glow=True):
+    """Runs the original Painter bloom + ASCII cell + atlas composite without HUD text."""
+    glow = painter._bloom(image) if show_glow else np.zeros_like(image)
+    char, front, back = painter._characters(*painter._cells(image + glow_tint * glow, kind))
+
+    import pygame
+    ink = painter.atlas[char.T].transpose(0, 2, 1, 3).reshape(painter.grid_size)
+    mask = pygame.Surface(painter.grid_size, 0, 32)
+    pygame.surfarray.blit_array(mask, ink)
+    letters = painter._layer(front)
+    letters.blit(mask, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+    pygame.surfarray.blit_array(mask, 0xFFFFFF - ink)
+    ground = painter._layer(back)
+    ground.blit(mask, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+    letters.blit(ground, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
+
+    painter.canvas.fill(bg_color)
+    if show_glow:
+        light = pygame.surfarray.make_surface(
+            (np.clip(glow, 0, 1) * 255 + 0.5).astype(np.uint8).transpose(1, 0, 2)
+        )
+        painter.canvas.blit(pygame.transform.smoothscale(light, painter.grid_size), (0, 0))
+    painter.canvas.blit(letters, (0, 0), special_flags=pygame.BLEND_RGB_MAX)
+    return painter.canvas._arr.copy()
+
+def _build_rose_cache(scene, ns):
+    """Precomputes heavy static rose-bouquet sublayers (tails, backdrop, petals, embers) once."""
+    w, h = int(scene.width), int(scene.height)
+    n_ch = 5
+    knot = ns.get("KNOT", (310.0, 805.0))
+    seed = int(ns.get("SEED", 47))
+    tails_spec = ns.get("TAILS", ())
+    petals_spec = ns.get("PETALS", ())
+    front_embers = int(ns.get("FRONT_EMBERS", 0))
+
+    saved_image = getattr(scene, "image", None)
+    saved_kind = getattr(scene, "kind", None)
+    orig_stamp = scene.stamp
+
+    # 1. Precompute ribbon tail sprites by capturing calls from scene._tail()
+    tail_sprites = []
+    if tails_spec and hasattr(scene, "_tail"):
+        def _capture_stamp(sprite, place, angle=0.0, **kwargs):
+            tail_sprites.append((sprite, place, angle))
+        try:
+            scene.stamp = _capture_stamp
+            for tail in tails_spec:
+                scene._tail(tail)
+        except Exception:
+            tail_sprites = []
+        finally:
+            scene.stamp = orig_stamp
+
+    # 2. Precompute backdrop (halo + dust + back embers + firework) on an empty buffer
+    backdrop_img = None
+    backdrop_kind = None
+    if hasattr(scene, "_backdrop"):
+        try:
+            scene.image = np.zeros((w * h, n_ch), np.float32)
+            scene.kind = np.zeros(w * h, np.uint8)
+            scene._backdrop(np.random.default_rng((seed, 52)))
+            backdrop_img = scene.image[:, :3].copy()
+            backdrop_kind = scene.kind.copy()
+        except Exception:
+            backdrop_img = None
+            backdrop_kind = None
+
+    # 3. Precompute floating front petals layer
+    petals_img = None
+    petals_kind = None
+    if petals_spec and hasattr(scene, "_petal"):
+        try:
+            scene.image = np.zeros((w * h, n_ch), np.float32)
+            scene.kind = np.zeros(w * h, np.uint8)
+            for petal in petals_spec:
+                scene._petal(*petal)
+            petals_img = scene.image.copy()
+            petals_kind = scene.kind.copy()
+        except Exception:
+            petals_img = None
+            petals_kind = None
+
+    # 4. Precompute front rising embers layer
+    embers_img = None
+    embers_kind = None
+    if front_embers > 0 and hasattr(scene, "_embers"):
+        try:
+            scene.image = np.zeros((w * h, n_ch), np.float32)
+            scene.kind = np.zeros(w * h, np.uint8)
+            scene._embers(np.random.default_rng((seed, 53)), front_embers)
+            embers_img = scene.image[:, :3].copy()
+            embers_kind = scene.kind.copy()
+        except Exception:
+            embers_img = None
+            embers_kind = None
+
+    # 5. Precompute static bouquet rose offsets
+    roses_spec = ns.get("ROSES", ())
+    rose_lifts = []
+    for spec in roses_spec:
+        vec = np.array([float(spec[3]), float(spec[4]), 1.0], np.float32)
+        nrm = float(np.linalg.norm(vec)) or 1.0
+        lift = 0.42 * float(spec[2]) * (vec[:2] / nrm)
+        rose_lifts.append((float(spec[0]) - float(lift[0]), float(spec[1]) - float(lift[1])))
+
+    if saved_image is not None:
+        scene.image = saved_image
+    if saved_kind is not None:
+        scene.kind = saved_kind
+
+    return {
+        "knot": knot,
+        "tails": tail_sprites,
+        "backdrop_img": backdrop_img,
+        "backdrop_kind": backdrop_kind,
+        "petals_img": petals_img,
+        "petals_kind": petals_kind,
+        "embers_img": embers_img,
+        "embers_kind": embers_kind,
+        "rose_lifts": rose_lifts,
+    }
+
+def _compose_rose_painter_art_at(t_sec, show_glow=True):
+    """Animates starlit rose-bouquet Painter/Scene scripts (0..15s) without calling _draw_hud."""
+    painter = _STATE["painter"]
+    ns = _STATE["ns"]
+    scene = painter.scene
+    if _STATE["rose_cache"] is None:
+        _STATE["rose_cache"] = _build_rose_cache(scene, ns)
+    cache = _STATE["rose_cache"]
+
+    w, h = int(scene.width), int(scene.height)
+    bg_color = ns.get("BACKGROUND", (0, 0, 0))
+    glow_tint = float(ns.get("GLOW_TINT", 0.24)) if show_glow else 0.0
+    sheen_base = float(ns.get("SHEEN_PLACE", 1.714))
+    sheen = sheen_base + 0.35 * math.sin(t_sec * 0.90)
+    knot = cache["knot"]
+
+    back_angles = ns.get("BACK_ANGLES", ())
+    front_angles = ns.get("FRONT_ANGLES", ())
+    skirt_angle = float(ns.get("SKIRT_ANGLE", 0.0))
+    leaves_spec = ns.get("LEAVES", ())
+    leaf_angles = ns.get("LEAF_ANGLES", ())
+    bow_angle = float(ns.get("BOW_ANGLE", 0.0))
+    sparkles_spec = ns.get("SPARKLES", ())
+
+    scene.image = np.zeros((w * h, 5), np.float32)
+    scene.kind = np.zeros(w * h, np.uint8)
+
+    # 0.2s -> 1.6s: Lower stems
+    lstem_fade = _smooth(0.25, 1.45, t_sec)
+    if lstem_fade > 0.01:
+        scene.stamp(scene.lower_stems, knot, fade=lstem_fade)
+
+    # 0.5s -> 2.0s: Back wrapping papers
+    for i, paper in enumerate(scene.back):
+        angle = float(back_angles[i]) if i < len(back_angles) else 0.0
+        fade = _smooth(0.45 + i * 0.25, 1.65 + i * 0.25, t_sec)
+        if fade > 0.01:
+            scene.stamp(paper, knot, angle, sheen=sheen - i * 0.4, fade=fade)
+
+    # 1.0s -> 2.4s: Main stems
+    stem_fade = _smooth(1.0, 2.15, t_sec)
+    if stem_fade > 0.01:
+        scene.stamp(scene.stems, knot, fade=stem_fade)
+
+    # 1.3s -> 3.0s: Leaves unfurl
+    n_leaves = max(1, len(scene.leaves))
+    for i, leaf in enumerate(scene.leaves):
+        spec = leaves_spec[i] if i < len(leaves_spec) else ((knot[0], knot[1]),)
+        angle = float(leaf_angles[i]) if i < len(leaf_angles) else 0.0
+        st = 1.25 + (i / n_leaves) * 1.1
+        fade = _smooth(st, st + 0.65, t_sec)
+        if fade > 0.01:
+            scene.stamp(leaf, spec[0], angle, sheen=sheen, fade=fade)
+
+    # 1.8s -> 5.2s: Roses bloom one by one
+    rose_lifts = cache["rose_lifts"]
+    for i, rose in enumerate(scene.roses):
+        st = 1.75 + i * 0.46
+        fade = _smooth(st, st + 0.95, t_sec)
+        if fade > 0.01:
+            place = rose_lifts[i] if i < len(rose_lifts) else knot
+            scene.stamp(rose, place, sheen=sheen - 1.9 * i, fade=fade)
+
+    # 4.2s -> 5.8s: Front wrapping paper sheets & skirt
+    for i, paper in enumerate(scene.front):
+        angle = float(front_angles[i]) if i < len(front_angles) else 0.0
+        fade = _smooth(4.15 + i * 0.35, 5.25 + i * 0.35, t_sec)
+        if fade > 0.01:
+            scene.stamp(paper, knot, angle, sheen=sheen - i, fade=fade)
+
+    skirt_fade = _smooth(4.45, 5.55, t_sec)
+    if skirt_fade > 0.01:
+        scene.stamp(scene.skirt, knot, skirt_angle, sheen=sheen, fade=skirt_fade)
+
+    # 4.8s -> 6.5s: Precomputed satin ribbon tails & bow
+    tail_fade = _smooth(4.8, 6.1, t_sec)
+    if tail_fade > 0.01:
+        for tail_sprite, t_place, t_angle in cache["tails"]:
+            scene.stamp(tail_sprite, t_place, t_angle, sheen=sheen, fade=tail_fade)
+        bow_fade = _smooth(5.2, 6.4, t_sec)
+        if bow_fade > 0.01:
+            scene.stamp(scene.bow, knot, bow_angle, sheen=sheen, fade=bow_fade)
+
+    # Subtle animated firelight flicker & firework flashes on lit bouquet pixels
+    if hasattr(scene, "_firelight") and t_sec > 1.2:
+        try:
+            scene._firelight()
+        except Exception:
+            pass
+    if hasattr(scene, "_flash") and t_sec > 1.8:
+        flash_pulse = 0.72 + 0.28 * math.sin(t_sec * 1.85)
+        try:
+            lit = np.flatnonzero(scene.kind)
+            if lit.size > 0:
+                saved_rgb = scene.image[lit, :3].copy()
+                scene._flash()
+                scene.image[lit, :3] = saved_rgb + (scene.image[lit, :3] - saved_rgb) * np.float32(flash_pulse)
+        except Exception:
+            pass
+
+    # 0.0s -> 1.8s: Warm halo, dust & firework backdrop behind bouquet with gentle pulse
+    bd_fade = _smooth(0.0, 1.8, t_sec) * (0.86 + 0.14 * math.sin(t_sec * 1.15))
+    if cache["backdrop_img"] is not None and bd_fade > 0.01:
+        alpha_front = scene.image[:, 4:5]
+        bg_layer = cache["backdrop_img"] * np.float32(bd_fade)
+        scene.image[:, :3] = bg_layer * (1.0 - alpha_front) + scene.image[:, :3]
+        if cache["backdrop_kind"] is not None:
+            scene.kind = np.where(alpha_front[:, 0] > 0.5, scene.kind, np.maximum(scene.kind, cache["backdrop_kind"]))
+
+    # 5.3s+: Twinkling star sparkles
+    spark_fade = _smooth(5.2, 6.8, t_sec)
+    if spark_fade > 0.01 and sparkles_spec and hasattr(scene, "_star"):
+        for idx, (sx, sy, s_size, s_light) in enumerate(sparkles_spec):
+            twinkle = 0.62 + 0.38 * math.sin(t_sec * 2.6 + idx * 1.7)
+            scene._star((sx, sy), s_size, float(s_light) * spark_fade * twinkle)
+
+    # 5.8s+: Floating petals (precomputed sprite buffer faded cleanly)
+    petal_fade = _smooth(5.8, 7.6, t_sec)
+    if cache["petals_img"] is not None and petal_fade > 0.01:
+        p_img = cache["petals_img"] * np.float32(petal_fade)
+        p_a = p_img[:, 4:5]
+        scene.image[:, :3] = scene.image[:, :3] * (1.0 - p_a) + p_img[:, :3]
+        if cache["petals_kind"] is not None:
+            p_mask = cache["petals_kind"] > 0
+            scene.kind[p_mask] = cache["petals_kind"][p_mask]
+
+    # 1.0s+: Warm rising front embers with subtle breathing glow
+    ember_fade = _smooth(0.8, 2.6, t_sec) * (0.78 + 0.22 * math.sin(t_sec * 2.1))
+    if cache["embers_img"] is not None and ember_fade > 0.01:
+        scene.image[:, :3] += cache["embers_img"] * np.float32(ember_fade)
+        if cache["embers_kind"] is not None:
+            e_mask = cache["embers_kind"] > 0
+            scene.kind[e_mask] = cache["embers_kind"][e_mask]
+
+    return _finish_painter_surface(painter, scene.image[:, :3].reshape(h, w, 3), scene.kind.reshape(h, w), bg_color, glow_tint, show_glow)
+
 def _compose_painter_art_at(t_sec, show_glow=True):
     """
-    Renders the exact unchanged Painter/Scene Python objects at time t_sec (0..15s)
-    matching the reference video's progressive assembly while keeping every single
-    drawing operation inside the original Python Painter/Scene code.
+    Renders unchanged Painter/Scene Python objects at time t_sec (0..15s),
+    supporting both peony-style and starlit rose-bouquet Painter scripts
+    while suppressing hardcoded in-canvas HUD/watermark text.
     """
     painter = _STATE["painter"]
     ns = _STATE["ns"]
     scene = painter.scene
 
-    has_scene_parts = all(
+    has_peony_parts = all(
         hasattr(scene, attr)
         for attr in ("back", "front", "skirt", "apron", "stems", "lower_stems",
                      "leaves", "fillers", "sprigs", "peonies", "_dust", "_petals",
                      "_paper", "_ribbon", "_sparkle")
     )
 
-    # Full completed frame cache for steady-state loop or unknown Painter layouts
-    if not has_scene_parts:
+    has_rose_parts = (not has_peony_parts) and all(
+        hasattr(scene, attr)
+        for attr in ("roses", "back", "front", "skirt", "stems", "lower_stems",
+                     "leaves", "bow", "stamp")
+    )
+
+    if has_rose_parts:
+        return _compose_rose_painter_art_at(t_sec, show_glow=show_glow)
+
+    # Unknown Painter layout fallback: cache clean HUD-free render and apply smooth reveal + breathing glow
+    if not has_peony_parts:
         if _STATE["cached_final_art"] is None:
             surf = painter.draw()
             _STATE["cached_final_art"] = surf._arr.copy()
-        return _STATE["cached_final_art"]
+        base = _STATE["cached_final_art"]
+        reveal = _smooth(0.0, 2.2, t_sec)
+        breath = 0.93 + 0.07 * math.sin(t_sec * 1.4)
+        gain = np.float32(max(0.0, reveal * breath))
+        if gain >= 0.995:
+            return base
+        return np.clip(base.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
     knot = ns.get("KNOT", (243.0, 965.0))
     sheen_base = float(ns.get("SHEEN", 0.0))
@@ -630,30 +909,14 @@ def _compose_painter_art_at(t_sec, show_glow=True):
         scene._petals(shifted_front)
 
     # Run the EXACT unchanged Painter post-pipeline (_bloom -> _cells -> _characters -> atlas composite)
-    image = scene.image.reshape(scene.height, scene.width, 3)
-    kind = scene.kind.reshape(scene.height, scene.width)
-    glow = painter._bloom(image) if show_glow else np.zeros_like(image)
-    char, front, back = painter._characters(*painter._cells(image + glow_tint * glow, kind))
-
-    import pygame
-    ink = painter.atlas[char.T].transpose(0, 2, 1, 3).reshape(painter.grid_size)
-    mask = pygame.Surface(painter.grid_size, 0, 32)
-    pygame.surfarray.blit_array(mask, ink)
-    letters = painter._layer(front)
-    letters.blit(mask, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
-    pygame.surfarray.blit_array(mask, 0xFFFFFF - ink)
-    ground = painter._layer(back)
-    ground.blit(mask, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
-    letters.blit(ground, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
-
-    painter.canvas.fill(bg_color)
-    if show_glow:
-        light = pygame.surfarray.make_surface(
-            (np.clip(glow, 0, 1) * 255 + 0.5).astype(np.uint8).transpose(1, 0, 2)
-        )
-        painter.canvas.blit(pygame.transform.smoothscale(light, painter.grid_size), (0, 0))
-    painter.canvas.blit(letters, (0, 0), special_flags=pygame.BLEND_RGB_MAX)
-    return painter.canvas._arr.copy()
+    return _finish_painter_surface(
+        painter,
+        scene.image.reshape(scene.height, scene.width, 3),
+        scene.kind.reshape(scene.height, scene.width),
+        bg_color,
+        glow_tint,
+        show_glow=show_glow,
+    )
 
 def _get_art_rgb(t_sec, show_glow=True):
     mode = _STATE["mode"]

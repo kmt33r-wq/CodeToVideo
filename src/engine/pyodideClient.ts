@@ -51,7 +51,7 @@ class PyodideWorkerClient {
 
   private ensureWorker(): Worker {
     if (this.worker) return this.worker;
-    const worker = new Worker(`${import.meta.env.BASE_URL}pyodide-worker.js?v=15`);
+    const worker = new Worker(`${import.meta.env.BASE_URL}pyodide-worker.js?v=16`);
     worker.onmessage = (event: MessageEvent) => {
       const msg = event.data || {};
       if (msg.type === 'progress') {
